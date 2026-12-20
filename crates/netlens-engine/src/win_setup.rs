@@ -102,6 +102,7 @@ pub fn enable_system_proxy(proxy_addr: &str) -> Result<()> {
             anyhow::bail!("reg.exe failed: {}", err.trim());
         }
     }
+    notify_wininet_proxy_change();
     Ok(())
 }
 
@@ -124,10 +125,42 @@ pub fn disable_system_proxy() -> Result<()> {
         let err = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!("reg.exe failed disabling proxy: {}", err.trim());
     }
+    notify_wininet_proxy_change();
     Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn disable_system_proxy() -> Result<()> {
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut core::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut core::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn notify_wininet_proxy_change() {
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    unsafe {
+        let _ = InternetSetOptionW(
+            core::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            core::ptr::null_mut(),
+            0,
+        );
+        let _ = InternetSetOptionW(
+            core::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            core::ptr::null_mut(),
+            0,
+        );
+    }
 }

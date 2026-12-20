@@ -214,6 +214,37 @@ fn is_ca_trusted_win() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut core::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut core::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn notify_wininet_proxy_change() {
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    unsafe {
+        let _ = InternetSetOptionW(
+            core::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            core::ptr::null_mut(),
+            0,
+        );
+        let _ = InternetSetOptionW(
+            core::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            core::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn set_windows_system_proxy(enable: bool, proxy_addr: &str) -> anyhow::Result<()> {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     if enable {
@@ -245,6 +276,7 @@ fn set_windows_system_proxy(enable: bool, proxy_addr: &str) -> anyhow::Result<()
             anyhow::bail!("reg.exe failed disabling proxy");
         }
     }
+    notify_wininet_proxy_change();
     Ok(())
 }
 
