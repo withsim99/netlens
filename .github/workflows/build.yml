@@ -30,12 +30,19 @@ jobs:
       - name: Build CLI and Slint GUI (Release)
         run: cargo build --release --workspace --target x86_64-pc-windows-msvc
 
+      - name: Download Wintun Driver DLL (amd64)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "wintun.zip"
+          Expand-Archive -Path "wintun.zip" -DestinationPath "wintun_extract" -Force
+
       - name: Package Windows ZIP
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item "target/x86_64-pc-windows-msvc/release/netlens-cli.exe" dist/
           Copy-Item "target/x86_64-pc-windows-msvc/release/netlens-gui.exe" dist/
+          Copy-Item "wintun_extract/wintun/bin/amd64/wintun.dll" dist/
           Copy-Item README.md dist/
           Compress-Archive -Path dist/* -DestinationPath "netlens-windows-x86_64.zip" -Force
 
