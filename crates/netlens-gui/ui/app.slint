@@ -1,0 +1,537 @@
+import { Button, ComboBox, LineEdit, ListView, TextEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct TrafficRow {
+    id: string,
+    time: string,
+    protocol: string,
+    process: string,
+    method: string,
+    status: string,
+    file-type: string,
+    host: string,
+    target: string,
+    size: string,
+    flags: string,
+}
+
+export struct PendingRow {
+    intercept-id: string,
+    stage: string,
+    protocol: string,
+    process: string,
+    method: string,
+    target: string,
+}
+
+export component AppWindow inherits Window {
+    title: "NetLens — Lightweight Network Interceptor";
+    preferred-width: 1180px;
+    preferred-height: 740px;
+    min-width: 900px;
+    min-height: 580px;
+
+    // Theme
+    in-out property <bool> dark-mode: true;
+    property <color> bg-primary: dark-mode ? #111418 : #f5f7fa;
+    property <color> bg-surface: dark-mode ? #191e24 : #ffffff;
+    property <color> bg-elevated: dark-mode ? #222933 : #eef2f6;
+    property <color> border-col: dark-mode ? #2d3643 : #d5dde7;
+    property <color> text-primary: dark-mode ? #e6edf3 : #1b222c;
+    property <color> text-muted: dark-mode ? #8b949e : #5c6876;
+    property <color> accent: #2f81f7;
+    property <color> accent-soft: dark-mode ? #1d3557 : #dceafe;
+    property <color> danger: #e5534b;
+    property <color> success: #3fb950;
+    property <color> warn: #d29922;
+
+    background: bg-primary;
+
+    // Navigation & Connection State
+    in-out property <int> active-tab: 0; // 0 = Live, 1 = Intercept Queue, 2 = Capture Reader
+    in-out property <bool> connected: false;
+    in-out property <bool> recording: true;
+    in-out property <bool> intercept-enabled: false;
+    in-out property <string> status-text: "Disconnected — Click Start Engine or Connect";
+    in-out property <string> ipc-addr: "127.0.0.1:9099";
+    in-out property <string> capture-file-label: "No capture loaded";
+
+    // Filters
+    in-out property <string> filter-app: "";
+    in-out property <string> filter-domain: "";
+    in-out property <string> filter-file-type: "all";
+    in-out property <string> filter-protocol: "ALL";
+    in-out property <string> filter-search: "";
+
+    // Live / Capture Traffic List & Inspector
+    in-out property <[TrafficRow]> traffic-rows: [];
+    in-out property <int> selected-record-index: -1;
+    in-out property <string> detail-summary: "Select a request, WebSocket frame, or TCP/UDP packet to inspect.";
+    in-out property <string> detail-req-headers: "";
+    in-out property <string> detail-req-body: "";
+    in-out property <string> detail-res-headers: "";
+    in-out property <string> detail-res-body: "";
+
+    // Interception Queue & Editor
+    in-out property <[PendingRow]> pending-rows: [];
+    in-out property <int> selected-pending-index: -1;
+    in-out property <string> edit-intercept-id: "";
+    in-out property <string> edit-target: "";
+    in-out property <string> edit-status-code: "";
+    in-out property <string> edit-headers: "";
+    in-out property <string> edit-body: "";
+
+    // Callbacks
+    callback start-engine();
+    callback switch-tab(int);
+    callback toggle-connect();
+    callback open-capture-file();
+    callback toggle-recording();
+    callback toggle-intercept();
+    callback apply-filters();
+    callback clear-traffic();
+    callback select-record(int);
+    callback select-pending(int);
+    callback intercept-forward();
+    callback intercept-modify();
+    callback intercept-drop();
+    callback intercept-forward-all();
+
+    VerticalBox {
+        padding: 10px;
+        spacing: 8px;
+
+        // Top Control Bar
+        Rectangle {
+            background: bg-surface;
+            border-color: border-col;
+            border-width: 1px;
+            border-radius: 6px;
+            height: 48px;
+
+            HorizontalBox {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalBox {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: "NetLens";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: connected ? success : text-muted;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    LineEdit {
+                        text <=> root.ipc-addr;
+                        placeholder-text: "127.0.0.1:9099";
+                        width: 135px;
+                    }
+
+                    Button {
+                        text: "Start Engine";
+                        clicked => { root.start-engine(); }
+                    }
+
+                    Button {
+                        text: connected ? "Disconnect" : "Connect";
+                        clicked => { root.toggle-connect(); }
+                    }
+
+                    Button {
+                        text: recording ? "Rec: ON" : "Rec: OFF";
+                        clicked => { root.toggle-recording(); }
+                    }
+
+                    Button {
+                        text: intercept-enabled ? "Intercept: ON" : "Intercept: OFF";
+                        clicked => { root.toggle-intercept(); }
+                    }
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Button {
+                        text: "Open .nlcap";
+                        clicked => { root.open-capture-file(); }
+                    }
+
+                    Button {
+                        text: dark-mode ? "Light" : "Dark";
+                        clicked => { root.dark-mode = !root.dark-mode; }
+                    }
+                }
+            }
+        }
+
+        // Mode Tabs & Filter Bar
+        Rectangle {
+            background: bg-surface;
+            border-color: border-col;
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalBox {
+                padding: 8px;
+                spacing: 6px;
+
+                HorizontalBox {
+                    spacing: 6px;
+                    alignment: space-between;
+
+                    HorizontalBox {
+                        spacing: 6px;
+
+                        Button {
+                            text: "Live Monitor (" + traffic-rows.length + ")";
+                            primary: active-tab == 0;
+                            clicked => { root.switch-tab(0); }
+                        }
+
+                        Button {
+                            text: "Intercept Queue (" + pending-rows.length + ")";
+                            primary: active-tab == 1;
+                            clicked => { root.switch-tab(1); }
+                        }
+
+                        Button {
+                            text: "Capture Reader";
+                            primary: active-tab == 2;
+                            clicked => { root.switch-tab(2); }
+                        }
+                    }
+
+                    Text {
+                        text: active-tab == 2 ? capture-file-label : status-text;
+                        color: text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Filters Row
+                HorizontalBox {
+                    spacing: 6px;
+
+                    LineEdit {
+                        text <=> root.filter-app;
+                        placeholder-text: "App / Process (e.g. firefox)";
+                        horizontal-stretch: 1;
+                    }
+
+                    LineEdit {
+                        text <=> root.filter-domain;
+                        placeholder-text: "Domain (e.g. *.example.com)";
+                        horizontal-stretch: 1;
+                    }
+
+                    ComboBox {
+                        model: ["ALL", "HTTPS", "HTTP", "WS", "WSS", "TCP", "UDP"];
+                        current-value <=> root.filter-protocol;
+                        width: 92px;
+                    }
+
+                    ComboBox {
+                        model: ["all", "json", "js", "html", "css", "image", "video", "audio", "pdf", "wasm", "xml", "text", "binary"];
+                        current-value <=> root.filter-file-type;
+                        width: 96px;
+                    }
+
+                    LineEdit {
+                        text <=> root.filter-search;
+                        placeholder-text: "Search URL / body...";
+                        horizontal-stretch: 1;
+                    }
+
+                    Button {
+                        text: "Apply";
+                        clicked => { root.apply-filters(); }
+                    }
+
+                    Button {
+                        text: "Clear";
+                        clicked => { root.clear-traffic(); }
+                    }
+                }
+            }
+        }
+
+        // Main Workspace: Live Monitor / Capture Reader
+        if active-tab != 1 : HorizontalBox {
+            spacing: 8px;
+            vertical-stretch: 1;
+
+            // Traffic Table Pane
+            Rectangle {
+                background: bg-surface;
+                border-color: border-col;
+                border-width: 1px;
+                border-radius: 6px;
+                horizontal-stretch: 3;
+
+                VerticalBox {
+                    padding: 6px;
+                    spacing: 4px;
+
+                    // Column Header
+                    Rectangle {
+                        height: 26px;
+                        background: bg-elevated;
+                        border-radius: 4px;
+
+                        HorizontalBox {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+
+                            Text { text: "Time"; width: 62px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Proto"; width: 48px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "App"; width: 105px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Method"; width: 68px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Code"; width: 40px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Type"; width: 52px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Target / URL"; horizontal-stretch: 1; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Size"; width: 56px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                        }
+                    }
+
+                    ListView {
+                        vertical-stretch: 1;
+
+                        for row[idx] in root.traffic-rows : Rectangle {
+                            height: 28px;
+                            background: idx == root.selected-record-index ? accent-soft : (Math.mod(idx, 2) == 0 ? bg-surface : bg-primary);
+                            border-radius: 3px;
+
+                            TouchArea {
+                                clicked => { root.select-record(idx); }
+                            }
+
+                            HorizontalBox {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 6px;
+
+                                Text { text: row.time; width: 62px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.protocol; width: 48px; font-size: 11px; font-weight: 700; color: accent; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.process; width: 105px; font-size: 11px; color: text-primary; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.method; width: 68px; font-size: 11px; font-weight: 600; color: text-primary; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.status; width: 40px; font-size: 11px; color: text-primary; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.file-type; width: 52px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.target; horizontal-stretch: 1; font-size: 11px; color: text-primary; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.size; width: 56px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Detail Inspector Pane
+            Rectangle {
+                background: bg-surface;
+                border-color: border-col;
+                border-width: 1px;
+                border-radius: 6px;
+                horizontal-stretch: 2;
+
+                VerticalBox {
+                    padding: 8px;
+                    spacing: 6px;
+
+                    Text {
+                        text: detail-summary;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: text-primary;
+                        wrap: word-wrap;
+                    }
+
+                    Text { text: "Request Headers"; font-size: 11px; font-weight: 600; color: text-muted; }
+                    TextEdit {
+                        text: detail-req-headers;
+                        read-only: true;
+                        font-size: 11px;
+                        vertical-stretch: 1;
+                    }
+
+                    Text { text: "Request Body / Outbound Payload"; font-size: 11px; font-weight: 600; color: text-muted; }
+                    TextEdit {
+                        text: detail-req-body;
+                        read-only: true;
+                        font-size: 11px;
+                        vertical-stretch: 1;
+                    }
+
+                    Text { text: "Response Headers"; font-size: 11px; font-weight: 600; color: text-muted; }
+                    TextEdit {
+                        text: detail-res-headers;
+                        read-only: true;
+                        font-size: 11px;
+                        vertical-stretch: 1;
+                    }
+
+                    Text { text: "Response Body / Inbound Payload"; font-size: 11px; font-weight: 600; color: text-muted; }
+                    TextEdit {
+                        text: detail-res-body;
+                        read-only: true;
+                        font-size: 11px;
+                        vertical-stretch: 2;
+                    }
+                }
+            }
+        }
+
+        // Main Workspace: Interactive Interception Queue & Editor
+        if active-tab == 1 : HorizontalBox {
+            spacing: 8px;
+            vertical-stretch: 1;
+
+            // Left: Paused Items Queue
+            Rectangle {
+                background: bg-surface;
+                border-color: border-col;
+                border-width: 1px;
+                border-radius: 6px;
+                horizontal-stretch: 2;
+
+                VerticalBox {
+                    padding: 8px;
+                    spacing: 6px;
+
+                    HorizontalBox {
+                        alignment: space-between;
+                        Text {
+                            text: "Paused Queue (" + pending-rows.length + ")";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: text-primary;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: "Forward All";
+                            clicked => { root.intercept-forward-all(); }
+                        }
+                    }
+
+                    ListView {
+                        vertical-stretch: 1;
+
+                        for item[idx] in root.pending-rows : Rectangle {
+                            height: 44px;
+                            background: idx == root.selected-pending-index ? accent-soft : bg-elevated;
+                            border-radius: 4px;
+
+                            TouchArea {
+                                clicked => { root.select-pending(idx); }
+                            }
+
+                            VerticalBox {
+                                padding: 6px;
+                                spacing: 2px;
+
+                                HorizontalBox {
+                                    spacing: 6px;
+                                    Text { text: item.stage; font-size: 11px; font-weight: 700; color: warn; }
+                                    Text { text: item.protocol; font-size: 11px; font-weight: 700; color: accent; }
+                                    Text { text: item.process; font-size: 11px; color: text-muted; overflow: elide; }
+                                }
+                                Text {
+                                    text: item.method + " " + item.target;
+                                    font-size: 11px;
+                                    color: text-primary;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right: Live Request / Response / Frame Editor
+            Rectangle {
+                background: bg-surface;
+                border-color: border-col;
+                border-width: 1px;
+                border-radius: 6px;
+                horizontal-stretch: 3;
+
+                VerticalBox {
+                    padding: 8px;
+                    spacing: 6px;
+
+                    HorizontalBox {
+                        spacing: 6px;
+                        alignment: space-between;
+
+                        Text {
+                            text: edit-intercept-id == "" ? "No paused item selected" : "Editing Intercept: " + edit-intercept-id;
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalBox {
+                            spacing: 6px;
+                            Button {
+                                text: "Forward";
+                                clicked => { root.intercept-forward(); }
+                            }
+                            Button {
+                                text: "Modify & Send";
+                                primary: true;
+                                clicked => { root.intercept-modify(); }
+                            }
+                            Button {
+                                text: "Drop";
+                                clicked => { root.intercept-drop(); }
+                            }
+                        }
+                    }
+
+                    HorizontalBox {
+                        spacing: 6px;
+                        LineEdit {
+                            text <=> root.edit-target;
+                            placeholder-text: "Target URL / Endpoint";
+                            horizontal-stretch: 4;
+                        }
+                        LineEdit {
+                            text <=> root.edit-status-code;
+                            placeholder-text: "Status (e.g. 200)";
+                            width: 110px;
+                        }
+                    }
+
+                    Text { text: "Headers (Key: Value per line)"; font-size: 11px; font-weight: 600; color: text-muted; }
+                    TextEdit {
+                        text <=> root.edit-headers;
+                        font-size: 11px;
+                        vertical-stretch: 1;
+                    }
+
+                    Text { text: "Body / Payload (use base64:... for binary)"; font-size: 11px; font-weight: 600; color: text-muted; }
+                    TextEdit {
+                        text <=> root.edit-body;
+                        font-size: 11px;
+                        vertical-stretch: 2;
+                    }
+                }
+            }
+        }
+    }
+}

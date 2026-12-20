@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/netlens-proto",
+    "crates/netlens-engine",
+    "crates/netlens-cli",
+    "crates/netlens-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["NetLens Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bytes = "1.9"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dashmap = "6.1"
+dirs = "5.0"
+netstat2 = "0.11"
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+rfd = "0.15"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+slint = { version = "1.9", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-femtovg", "renderer-software"] }
+slint-build = "1.9"
+sysinfo = "0.32"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+tokio-rustls = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
