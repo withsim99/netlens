@@ -1,0 +1,48 @@
+name: Build NetLens Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build (Windows x86_64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI and Slint GUI (Release)
+        run: cargo build --release --workspace --target x86_64-pc-windows-msvc
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item "target/x86_64-pc-windows-msvc/release/netlens-cli.exe" dist/
+          Copy-Item "target/x86_64-pc-windows-msvc/release/netlens-gui.exe" dist/
+          Copy-Item README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath "netlens-windows-x86_64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: netlens-windows-x86_64
+          path: netlens-windows-x86_64.zip
+
+  # Additional OS targets (Linux / macOS) can be added here once the Windows build is finalized.
