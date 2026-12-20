@@ -258,12 +258,58 @@ pub fn record_matches_filter(rec: &TrafficRecord, filter: &FilterSpec) -> bool {
     if !filter.file_types.is_empty() {
         let ft_l = rec.file_type.to_ascii_lowercase();
         let ct_l = rec.content_type.to_ascii_lowercase();
+        let url_path = rec
+            .url_or_target
+            .split('?')
+            .next()
+            .unwrap_or(&rec.url_or_target)
+            .to_ascii_lowercase();
         let matched = filter.file_types.iter().any(|f| {
-            let f_l = f.trim().to_ascii_lowercase();
-            ft_l == f_l || ct_l.contains(&f_l)
+            let f_l = f.trim().trim_start_matches('.').to_ascii_lowercase();
+            ft_l == f_l
+                || ct_l.contains(&f_l)
+                || url_path.ends_with(&format!(".{f_l}"))
         });
         if !matched {
             return false;
+        }
+    }
+    if !filter.request_types.is_empty() {
+        let matched = filter
+            .request_types
+            .iter()
+            .any(|rt| record_matches_request_type(rec, rt));
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(ref u) = filter.url_contains {
+        let u_l = u.trim().to_ascii_lowercase();
+        if !u_l.is_empty() && !rec.url_or_target.to_ascii_lowercase().contains(&u_l) {
+            return false;
+        }
+    }
+    if let Some(ref m) = filter.method {
+        let m_l = m.trim().to_ascii_lowercase();
+        if !m_l.is_empty() && !rec.method.to_ascii_lowercase().contains(&m_l) {
+            return false;
+        }
+    }
+    if let Some(ref st) = filter.status_filter {
+        let st_l = st.trim().to_ascii_lowercase();
+        if !st_l.is_empty() {
+            let Some(code) = rec.status_code else {
+                return false;
+            };
+            let code_s = code.to_string();
+            let matched = if st_l.ends_with("xx") && st_l.len() == 3 {
+                code_s.starts_with(&st_l[..1])
+            } else {
+                code_s == st_l
+            };
+            if !matched {
+                return false;
+            }
         }
     }
     if let Some(ref q) = filter.search_text {
@@ -282,4 +328,37 @@ pub fn record_matches_filter(rec: &TrafficRecord, filter: &FilterSpec) -> bool {
         }
     }
     true
+}
+
+fn record_matches_request_type(rec: &TrafficRecord, rt: &str) -> bool {
+    let r = rt.trim().to_ascii_lowercase();
+    let ft = rec.file_type.to_ascii_lowercase();
+    let ct = rec.content_type.to_ascii_lowercase();
+    match r.as_str() {
+        "xhr" | "fetch" | "api" => {
+            let has_xhr_hdr = rec.request_headers.iter().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("x-requested-with") && v.to_ascii_lowercase().contains("xmlhttprequest"))
+                    || (k.eq_ignore_ascii_case("sec-fetch-mode") && v.eq_ignore_ascii_case("cors"))
+                    || (k.eq_ignore_ascii_case("sec-fetch-dest") && v.eq_ignore_ascii_case("empty"))
+            });
+            has_xhr_hdr || matches!(ft.as_str(), "json" | "xml" | "protobuf") || ct.contains("json")
+        }
+        "doc" | "document" | "html" => ft == "html" || ct.contains("text/html"),
+        "script" | "js" => ft == "js" || ct.contains("javascript"),
+        "style" | "stylesheet" | "css" => ft == "css" || ct.contains("text/css"),
+        "img" | "image" => ft == "image" || ct.starts_with("image/"),
+        "media" => ft == "video" || ft == "audio" || ct.starts_with("video/") || ct.starts_with("audio/"),
+        "font" => ft == "font" || ct.contains("font"),
+        "ws" | "websocket" => matches!(rec.protocol, Protocol::Ws | Protocol::Wss),
+        "wss" => rec.protocol == Protocol::Wss,
+        "http" => rec.protocol == Protocol::Http,
+        "https" => rec.protocol == Protocol::Https,
+        "tcp" => rec.protocol == Protocol::Tcp,
+        "udp" => rec.protocol == Protocol::Udp,
+        other => {
+            rec.method.eq_ignore_ascii_case(other)
+                || rec.protocol.as_str().eq_ignore_ascii_case(other)
+                || ft == other
+        }
+    }
 }

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use netlens_engine::ca::CertificateAuthority;
+use netlens_engine::win_setup;
 use netlens_engine::{run_engine, EngineConfig};
 use netlens_proto::{CaptureStore, FilterSpec, Protocol};
 use tracing_subscriber::EnvFilter;
@@ -78,6 +79,14 @@ enum Commands {
         /// Optional explicit path to wintun.dll (defaults to executable directory / PATH)
         #[arg(long)]
         tun_dll: Option<PathBuf>,
+
+        /// Ensure NetLens Root CA is trusted in Windows Current User Root store before starting
+        #[arg(long)]
+        auto_ca: bool,
+
+        /// Enable Windows System Proxy pointing at --proxy-addr (restored on Ctrl+C)
+        #[arg(long)]
+        sys_proxy: bool,
     },
 
     /// Run the engine with the loopback IPC control server so `netlens-gui` can stream traffic
@@ -128,6 +137,14 @@ enum Commands {
         /// Optional explicit path to wintun.dll (defaults to executable directory / PATH)
         #[arg(long)]
         tun_dll: Option<PathBuf>,
+
+        /// Ensure NetLens Root CA is trusted in Windows Current User Root store before starting
+        #[arg(long)]
+        auto_ca: bool,
+
+        /// Enable Windows System Proxy pointing at --proxy-addr (restored on Ctrl+C)
+        #[arg(long)]
+        sys_proxy: bool,
     },
 
     /// Query and search a recorded `.nlcap` capture file from the terminal.
@@ -166,6 +183,14 @@ enum Commands {
     Ca {
         #[arg(long)]
         ca_dir: Option<PathBuf>,
+
+        /// Install NetLens Root CA into Windows Current User Trusted Root store
+        #[arg(long)]
+        install: bool,
+
+        /// Remove NetLens Root CA from Windows Current User Trusted Root store
+        #[arg(long)]
+        uninstall: bool,
     },
 }
 
@@ -190,6 +215,7 @@ fn build_filter(
         file_types: file_type,
         protocols,
         search_text: search,
+        ..Default::default()
     }
 }
 
@@ -220,8 +246,23 @@ async fn main() -> Result<()> {
             tun,
             tun_ip,
             tun_dll,
+            auto_ca,
+            sys_proxy,
         } => {
             let ca_dir = ca_dir.unwrap_or_else(CertificateAuthority::default_dir);
+            if auto_ca {
+                let ca = CertificateAuthority::load_or_create(&ca_dir)?;
+                if let Err(err) = win_setup::ensure_ca_trusted(ca.cert_path()) {
+                    eprintln!("Warning: auto CA trust skipped ({err})");
+                }
+            }
+            if sys_proxy {
+                if let Err(err) = win_setup::enable_system_proxy(&proxy_addr) {
+                    eprintln!("Warning: could not enable Windows system proxy ({err})");
+                } else {
+                    println!("  Windows System Proxy: ENABLED ({proxy_addr})");
+                }
+            }
             println!("NetLens CLI — Record-Only Mode (interception requires netlens-gui)");
             println!("  HTTP/HTTPS/WS Proxy : http://{proxy_addr}");
             println!("  SOCKS5 (TCP + UDP)  : socks5://{socks_addr}");
@@ -248,7 +289,20 @@ async fn main() -> Result<()> {
                 tun_ip,
                 tun_dll,
             };
-            run_engine(config).await?;
+            tokio::select! {
+                res = run_engine(config) => {
+                    if sys_proxy {
+                        let _ = win_setup::disable_system_proxy();
+                    }
+                    res?;
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    if sys_proxy {
+                        let _ = win_setup::disable_system_proxy();
+                        println!("\nWindows System Proxy restored.");
+                    }
+                }
+            }
         }
 
         Commands::Serve {
@@ -266,8 +320,23 @@ async fn main() -> Result<()> {
             tun,
             tun_ip,
             tun_dll,
+            auto_ca,
+            sys_proxy,
         } => {
             let ca_dir = ca_dir.unwrap_or_else(CertificateAuthority::default_dir);
+            if auto_ca {
+                let ca = CertificateAuthority::load_or_create(&ca_dir)?;
+                if let Err(err) = win_setup::ensure_ca_trusted(ca.cert_path()) {
+                    eprintln!("Warning: auto CA trust skipped ({err})");
+                }
+            }
+            if sys_proxy {
+                if let Err(err) = win_setup::enable_system_proxy(&proxy_addr) {
+                    eprintln!("Warning: could not enable Windows system proxy ({err})");
+                } else {
+                    println!("  Windows System Proxy: ENABLED ({proxy_addr})");
+                }
+            }
             println!("NetLens Engine — GUI Interception Server Mode");
             println!("  HTTP/HTTPS/WS Proxy : http://{proxy_addr}");
             println!("  SOCKS5 (TCP + UDP)  : socks5://{socks_addr}");
@@ -296,7 +365,20 @@ async fn main() -> Result<()> {
                 tun_ip,
                 tun_dll,
             };
-            run_engine(config).await?;
+            tokio::select! {
+                res = run_engine(config) => {
+                    if sys_proxy {
+                        let _ = win_setup::disable_system_proxy();
+                    }
+                    res?;
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    if sys_proxy {
+                        let _ = win_setup::disable_system_proxy();
+                        println!("\nWindows System Proxy restored.");
+                    }
+                }
+            }
         }
 
         Commands::Query {
@@ -349,9 +431,25 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Ca { ca_dir } => {
+        Commands::Ca {
+            ca_dir,
+            install,
+            uninstall,
+        } => {
+            if uninstall {
+                win_setup::remove_ca_trust()?;
+                println!("Removed NetLens Local Root CA from Windows Current User Root store.");
+                return Ok(());
+            }
             let dir = ca_dir.unwrap_or_else(CertificateAuthority::default_dir);
             let ca = CertificateAuthority::load_or_create(&dir)?;
+            if install {
+                match win_setup::ensure_ca_trusted(ca.cert_path())? {
+                    true => println!("Installed NetLens Local Root CA into Windows Trusted Root store."),
+                    false => println!("NetLens Local Root CA is already trusted."),
+                }
+                return Ok(());
+            }
             println!("NetLens Local Root CA is ready:");
             println!("  Certificate : {}", ca.cert_path().display());
             println!("  Private Key : {}", ca.key_path().display());

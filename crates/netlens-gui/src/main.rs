@@ -6,8 +6,8 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 
 use netlens_proto::{
-    CaptureStore, EngineCommand, EngineEvent, FilterSpec, InterceptDecision, PendingIntercept,
-    Protocol, TrafficRecord,
+    record_matches_filter, CaptureStore, EngineCommand, EngineEvent, FilterSpec, InterceptDecision,
+    PendingIntercept, TrafficRecord,
 };
 use slint::{ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc;
@@ -18,26 +18,34 @@ const MAX_LIVE_ROWS: usize = 500;
 
 struct GuiState {
     live_records: VecDeque<TrafficRecord>,
+    visible_records: Vec<TrafficRecord>,
     capture_records: Vec<TrafficRecord>,
     capture_store: Option<CaptureStore>,
     pending_items: Vec<PendingIntercept>,
+    selected_record_id: Option<String>,
+    active_filter: FilterSpec,
     cmd_tx: Option<mpsc::UnboundedSender<EngineCommand>>,
     spawned_engine: Option<Child>,
     recording: bool,
     intercept_enabled: bool,
+    sys_proxy_enabled: bool,
 }
 
 impl Default for GuiState {
     fn default() -> Self {
         Self {
             live_records: VecDeque::with_capacity(MAX_LIVE_ROWS),
+            visible_records: Vec::new(),
             capture_records: Vec::new(),
             capture_store: None,
             pending_items: Vec::new(),
+            selected_record_id: None,
+            active_filter: FilterSpec::default(),
             cmd_tx: None,
             spawned_engine: None,
             recording: true,
             intercept_enabled: false,
+            sys_proxy_enabled: false,
         }
     }
 }
@@ -94,57 +102,36 @@ fn to_pending_row(item: &PendingIntercept) -> PendingRow {
 }
 
 fn read_filter_from_ui(app: &AppWindow) -> FilterSpec {
-    let app_str = app.get_filter_app().to_string();
-    let domain_str = app.get_filter_domain().to_string();
-    let ft_str = app.get_filter_file_type().to_string();
-    let proto_str = app.get_filter_protocol().to_string();
-    let search_str = app.get_filter_search().to_string();
-
-    let include_domains = domain_str
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let file_types = if ft_str.eq_ignore_ascii_case("all") || ft_str.trim().is_empty() {
-        vec![]
-    } else {
-        vec![ft_str]
-    };
-
-    let protocols = if proto_str.eq_ignore_ascii_case("ALL") || proto_str.trim().is_empty() {
-        vec![]
-    } else {
-        Protocol::from_str_loose(&proto_str).into_iter().collect()
-    };
-
-    FilterSpec {
-        app_name: if app_str.trim().is_empty() {
-            None
-        } else {
-            Some(app_str)
-        },
-        pid: None,
-        include_domains,
-        exclude_domains: vec![],
-        file_types,
-        protocols,
-        search_text: if search_str.trim().is_empty() {
-            None
-        } else {
-            Some(search_str)
-        },
-    }
+    FilterSpec::parse_query(&app.get_filter_query())
 }
 
-fn refresh_traffic_model(app: &AppWindow, state: &GuiState) {
+fn refresh_traffic_model(app: &AppWindow, state: &mut GuiState) {
     let active_tab = app.get_active_tab();
-    let rows: Vec<TrafficRow> = if active_tab == 2 {
-        state.capture_records.iter().map(to_traffic_row).collect()
+    if active_tab == 2 {
+        state.visible_records = state.capture_records.clone();
     } else {
-        state.live_records.iter().map(to_traffic_row).collect()
-    };
+        state.visible_records = state
+            .live_records
+            .iter()
+            .filter(|rec| record_matches_filter(rec, &state.active_filter))
+            .cloned()
+            .collect();
+    }
+    let rows: Vec<TrafficRow> = state.visible_records.iter().map(to_traffic_row).collect();
     app.set_traffic_rows(ModelRc::new(VecModel::from(rows)));
+
+    // Keep the currently opened request highlighted at its updated row index without opening new ones
+    if let Some(ref sel_id) = state.selected_record_id {
+        let new_idx = state
+            .visible_records
+            .iter()
+            .position(|r| &r.id == sel_id)
+            .map(|i| i as i32)
+            .unwrap_or(-1);
+        app.set_selected_record_index(new_idx);
+    } else {
+        app.set_selected_record_index(-1);
+    }
 }
 
 fn refresh_pending_model(app: &AppWindow, state: &GuiState) {
@@ -158,25 +145,18 @@ fn show_record_details(app: &AppWindow, rec: &TrafficRecord) {
         .map(|c| c.to_string())
         .unwrap_or_else(|| "-".to_string());
     let summary = format!(
-        "[{}] {} {} -> {} (status: {}, app: {}, type: {}, {}ms)",
+        "[{}] {} {} ({} | {} | {}ms)",
         rec.protocol.as_str(),
         rec.method,
         rec.url_or_target,
-        rec.dst_host,
         status,
         rec.process.name,
-        rec.file_type,
         rec.duration_ms
     );
     app.set_detail_summary(SharedString::from(summary));
-    app.set_detail_req_headers(SharedString::from(TrafficRecord::format_headers(
-        &rec.request_headers,
-    )));
-    app.set_detail_req_body(SharedString::from(&rec.request_body));
-    app.set_detail_res_headers(SharedString::from(TrafficRecord::format_headers(
-        &rec.response_headers,
-    )));
-    app.set_detail_res_body(SharedString::from(&rec.response_body));
+    app.set_detail_raw_request(SharedString::from(rec.format_raw_request()));
+    app.set_detail_raw_response(SharedString::from(rec.format_raw_response()));
+    app.set_detail_overview(SharedString::from(rec.format_overview()));
 }
 
 fn load_pending_into_editor(app: &AppWindow, item: &PendingIntercept) {
@@ -219,10 +199,65 @@ fn find_cli_binary() -> PathBuf {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn is_ca_trusted_win() -> bool {
+    Command::new("certutil")
+        .args(["-user", "-verifystore", "Root", "NetLens Local Root CA"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_ca_trusted_win() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_system_proxy(enable: bool, proxy_addr: &str) -> anyhow::Result<()> {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    if enable {
+        for args in [
+            vec!["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"],
+            vec!["add", key, "/v", "ProxyServer", "/t", "REG_SZ", "/d", proxy_addr, "/f"],
+            vec![
+                "add",
+                key,
+                "/v",
+                "ProxyOverride",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "localhost;127.0.0.1;<local>",
+                "/f",
+            ],
+        ] {
+            let out = Command::new("reg").args(&args).output()?;
+            if !out.status.success() {
+                anyhow::bail!("reg.exe failed");
+            }
+        }
+    } else {
+        let out = Command::new("reg")
+            .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!("reg.exe failed disabling proxy");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_windows_system_proxy(_enable: bool, _proxy_addr: &str) -> anyhow::Result<()> {
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
     let app = AppWindow::new()?;
     let state = Arc::new(Mutex::new(GuiState::default()));
+    app.set_ca_trusted(is_ca_trusted_win());
 
     // Switch tabs (Live Monitor / Intercept Queue / Capture Reader)
     {
@@ -232,15 +267,70 @@ fn main() -> anyhow::Result<()> {
             let Some(app) = app_weak.upgrade() else { return };
             app.set_active_tab(tab);
             app.set_selected_record_index(-1);
-            let st = state_c.lock().unwrap();
-            refresh_traffic_model(&app, &st);
+            let mut st = state_c.lock().unwrap();
+            refresh_traffic_model(&app, &mut st);
         });
     }
 
-    // Start local netlens-cli engine in `serve` mode
+    // Trust local Root CA automatically via netlens-cli ca --install
+    {
+        let app_weak = app.as_weak();
+        app.on_trust_ca(move || {
+            let Some(app) = app_weak.upgrade() else { return };
+            let cli_bin = find_cli_binary();
+            match Command::new(&cli_bin).args(["ca", "--install"]).output() {
+                Ok(out) if out.status.success() => {
+                    app.set_ca_trusted(true);
+                    app.set_status_text(SharedString::from(
+                        "NetLens Root CA trusted — HTTPS/WSS ready",
+                    ));
+                }
+                Ok(out) => {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    app.set_status_text(SharedString::from(format!("CA trust failed: {msg}")));
+                }
+                Err(err) => {
+                    app.set_status_text(SharedString::from(format!(
+                        "Failed running {}: {err}",
+                        cli_bin.display()
+                    )));
+                }
+            }
+        });
+    }
+
+    // Toggle Windows System Proxy (127.0.0.1:8080) with clean restore on exit
     {
         let app_weak = app.as_weak();
         let state_c = state.clone();
+        app.on_toggle_sys_proxy(move || {
+            let Some(app) = app_weak.upgrade() else { return };
+            let mut st = state_c.lock().unwrap();
+            let next = !st.sys_proxy_enabled;
+            match set_windows_system_proxy(next, "127.0.0.1:8080") {
+                Ok(()) => {
+                    st.sys_proxy_enabled = next;
+                    app.set_sys_proxy_enabled(next);
+                    app.set_status_text(SharedString::from(if next {
+                        "Windows System Proxy ENABLED (127.0.0.1:8080)"
+                    } else {
+                        "Windows System Proxy DISABLED"
+                    }));
+                }
+                Err(err) => {
+                    app.set_status_text(SharedString::from(format!(
+                        "System proxy toggle failed: {err}"
+                    )));
+                }
+            }
+        });
+    }
+
+    // Start local netlens-cli engine in `serve` mode (auto-CA + auto-connect)
+    {
+        let app_weak = app.as_weak();
+        let state_c = state.clone();
+        let rt_c = rt.clone();
         app.on_start_engine(move || {
             let Some(app) = app_weak.upgrade() else { return };
             let ipc_addr = app.get_ipc_addr().to_string();
@@ -256,18 +346,41 @@ fn main() -> anyhow::Result<()> {
                     &ipc_addr,
                     "--output",
                     "live_session.nlcap",
+                    "--auto-ca",
                 ])
                 .spawn()
             {
                 Ok(child) => {
-                    let mut st = state_c.lock().unwrap();
-                    if let Some(mut old) = st.spawned_engine.take() {
-                        let _ = old.kill();
+                    {
+                        let mut st = state_c.lock().unwrap();
+                        if let Some(mut old) = st.spawned_engine.take() {
+                            let _ = old.kill();
+                        }
+                        st.spawned_engine = Some(child);
                     }
-                    st.spawned_engine = Some(child);
                     app.set_status_text(SharedString::from(format!(
-                        "Engine started ({ipc_addr}) — Click Connect"
+                        "Starting engine ({ipc_addr}) & connecting..."
                     )));
+                    let aw = app.as_weak();
+                    let st_check = state_c.clone();
+                    rt_c.spawn(async move {
+                        for _ in 0..10 {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            let already_conn = st_check.lock().unwrap().cmd_tx.is_some();
+                            if already_conn {
+                                break;
+                            }
+                            let aw_inner = aw.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = aw_inner.upgrade() {
+                                    app.set_ca_trusted(is_ca_trusted_win());
+                                    if !app.get_connected() {
+                                        app.invoke_toggle_connect();
+                                    }
+                                }
+                            });
+                        }
+                    });
                 }
                 Err(err) => {
                     app.set_status_text(SharedString::from(format!(
@@ -332,29 +445,39 @@ fn main() -> anyhow::Result<()> {
                                     st.live_records.pop_back();
                                 }
                                 if app.get_active_tab() == 0 {
-                                    refresh_traffic_model(&app, &st);
+                                    refresh_traffic_model(&app, &mut st);
                                 }
                             }
                             EngineEvent::InterceptPaused { item } => {
-                                let should_autoload = st.pending_items.is_empty();
-                                st.pending_items.push(item.clone());
+                                st.pending_items.push(item);
                                 refresh_pending_model(&app, &st);
-                                if should_autoload {
-                                    app.set_selected_pending_index(0);
-                                    load_pending_into_editor(&app, &item);
+                                // Do not auto-open new requests; keep current selection intact
+                                let current_id = app.get_edit_intercept_id().to_string();
+                                if !current_id.is_empty() {
+                                    let idx = st
+                                        .pending_items
+                                        .iter()
+                                        .position(|p| p.intercept_id == current_id)
+                                        .map(|i| i as i32)
+                                        .unwrap_or(-1);
+                                    app.set_selected_pending_index(idx);
                                 }
                             }
                             EngineEvent::InterceptResolved { intercept_id } => {
                                 st.pending_items.retain(|p| p.intercept_id != intercept_id);
                                 refresh_pending_model(&app, &st);
-                                if app.get_edit_intercept_id().as_str() == intercept_id {
-                                    if let Some(first) = st.pending_items.first().cloned() {
-                                        app.set_selected_pending_index(0);
-                                        load_pending_into_editor(&app, &first);
-                                    } else {
-                                        app.set_selected_pending_index(-1);
-                                        clear_editor(&app);
-                                    }
+                                let current_id = app.get_edit_intercept_id().to_string();
+                                if current_id == intercept_id {
+                                    app.set_selected_pending_index(-1);
+                                    clear_editor(&app);
+                                } else if !current_id.is_empty() {
+                                    let idx = st
+                                        .pending_items
+                                        .iter()
+                                        .position(|p| p.intercept_id == current_id)
+                                        .map(|i| i as i32)
+                                        .unwrap_or(-1);
+                                    app.set_selected_pending_index(idx);
                                 }
                             }
                             EngineEvent::Error { message } => {
@@ -440,6 +563,7 @@ fn main() -> anyhow::Result<()> {
                     let rows = store.query(&filter, 500).unwrap_or_default();
                     let count = rows.len();
                     let mut st = state_c.lock().unwrap();
+                    st.active_filter = filter;
                     st.capture_store = Some(store);
                     st.capture_records = rows;
                     app.set_active_tab(2);
@@ -449,7 +573,7 @@ fn main() -> anyhow::Result<()> {
                             .and_then(|n| n.to_str())
                             .unwrap_or("capture.nlcap")
                     )));
-                    refresh_traffic_model(&app, &st);
+                    refresh_traffic_model(&app, &mut st);
                 }
                 Err(err) => {
                     app.set_status_text(SharedString::from(format!(
@@ -460,7 +584,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Apply Filters (pushes live filter to engine AND re-queries open capture file)
+    // Apply unified search filter (updates live view, pushes to engine, and re-queries capture)
     {
         let app_weak = app.as_weak();
         let state_c = state.clone();
@@ -468,6 +592,7 @@ fn main() -> anyhow::Result<()> {
             let Some(app) = app_weak.upgrade() else { return };
             let filter = read_filter_from_ui(&app);
             let mut st = state_c.lock().unwrap();
+            st.active_filter = filter.clone();
             if let Some(ref tx) = st.cmd_tx {
                 let _ = tx.send(EngineCommand::UpdateFilter {
                     filter: filter.clone(),
@@ -478,7 +603,8 @@ fn main() -> anyhow::Result<()> {
                     st.capture_records = rows;
                 }
             }
-            refresh_traffic_model(&app, &st);
+            app.set_selected_record_index(-1);
+            refresh_traffic_model(&app, &mut st);
         });
     }
 
@@ -494,26 +620,23 @@ fn main() -> anyhow::Result<()> {
             } else {
                 st.live_records.clear();
             }
+            st.selected_record_id = None;
             app.set_selected_record_index(-1);
-            refresh_traffic_model(&app, &st);
+            refresh_traffic_model(&app, &mut st);
         });
     }
 
-    // Select a traffic record to inspect
+    // Select a traffic record to inspect in DevTools raw tabs
     {
         let app_weak = app.as_weak();
         let state_c = state.clone();
         app.on_select_record(move |idx| {
             let Some(app) = app_weak.upgrade() else { return };
             app.set_selected_record_index(idx);
-            let st = state_c.lock().unwrap();
-            let rec_opt = if app.get_active_tab() == 2 {
-                st.capture_records.get(idx as usize)
-            } else {
-                st.live_records.get(idx as usize)
-            };
-            if let Some(rec) = rec_opt {
-                show_record_details(&app, rec);
+            let mut st = state_c.lock().unwrap();
+            if let Some(rec) = st.visible_records.get(idx as usize).cloned() {
+                st.selected_record_id = Some(rec.id.clone());
+                show_record_details(&app, &rec);
             }
         });
     }
@@ -612,9 +735,15 @@ fn main() -> anyhow::Result<()> {
 
     app.run()?;
 
-    // Cleanly stop any engine child process spawned by the GUI
-    if let Some(mut child) = state.lock().unwrap().spawned_engine.take() {
-        let _ = child.kill();
+    // Cleanly restore Windows System Proxy and stop any engine child process spawned by the GUI
+    {
+        let mut st = state.lock().unwrap();
+        if st.sys_proxy_enabled {
+            let _ = set_windows_system_proxy(false, "127.0.0.1:8080");
+        }
+        if let Some(mut child) = st.spawned_engine.take() {
+            let _ = child.kill();
+        }
     }
 
     Ok(())

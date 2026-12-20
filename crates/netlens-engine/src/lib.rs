@@ -5,6 +5,7 @@ pub mod ipc_server;
 pub mod process;
 pub mod socks5;
 pub mod tun_capture;
+pub mod win_setup;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

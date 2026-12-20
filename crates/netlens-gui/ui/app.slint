@@ -1,4 +1,4 @@
-import { Button, ComboBox, LineEdit, ListView, TextEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button, LineEdit, ListView, TextEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
 
 export struct TrafficRow {
     id: string,
@@ -25,9 +25,9 @@ export struct PendingRow {
 
 export component AppWindow inherits Window {
     title: "NetLens — Lightweight Network Interceptor";
-    preferred-width: 1180px;
-    preferred-height: 740px;
-    min-width: 900px;
+    preferred-width: 1220px;
+    preferred-height: 760px;
+    min-width: 920px;
     min-height: 580px;
 
     // Theme
@@ -40,36 +40,35 @@ export component AppWindow inherits Window {
     property <color> text-muted: dark-mode ? #8b949e : #5c6876;
     property <color> accent: #2f81f7;
     property <color> accent-soft: dark-mode ? #1d3557 : #dceafe;
-    property <color> danger: #e5534b;
     property <color> success: #3fb950;
     property <color> warn: #d29922;
 
     background: bg-primary;
 
-    // Navigation & Connection State
+    // Navigation, Split Ratios & Connection State
     in-out property <int> active-tab: 0; // 0 = Live, 1 = Intercept Queue, 2 = Capture Reader
+    in-out property <int> inspector-tab: 0; // 0 = Request (Raw), 1 = Response (Raw), 2 = Overview
+    in-out property <float> split-ratio: 0.56;
+    in-out property <float> intercept-split-ratio: 0.38;
     in-out property <bool> connected: false;
     in-out property <bool> recording: true;
     in-out property <bool> intercept-enabled: false;
+    in-out property <bool> sys-proxy-enabled: false;
+    in-out property <bool> ca-trusted: false;
     in-out property <string> status-text: "Disconnected — Click Start Engine or Connect";
     in-out property <string> ipc-addr: "127.0.0.1:9099";
     in-out property <string> capture-file-label: "No capture loaded";
 
-    // Filters
-    in-out property <string> filter-app: "";
-    in-out property <string> filter-domain: "";
-    in-out property <string> filter-file-type: "all";
-    in-out property <string> filter-protocol: "ALL";
-    in-out property <string> filter-search: "";
+    // Unified Smart Filter Bar
+    in-out property <string> filter-query: "";
 
-    // Live / Capture Traffic List & Inspector
+    // Live / Capture Traffic List & DevTools Raw Inspector
     in-out property <[TrafficRow]> traffic-rows: [];
     in-out property <int> selected-record-index: -1;
     in-out property <string> detail-summary: "Select a request, WebSocket frame, or TCP/UDP packet to inspect.";
-    in-out property <string> detail-req-headers: "";
-    in-out property <string> detail-req-body: "";
-    in-out property <string> detail-res-headers: "";
-    in-out property <string> detail-res-body: "";
+    in-out property <string> detail-raw-request: "";
+    in-out property <string> detail-raw-response: "";
+    in-out property <string> detail-overview: "";
 
     // Interception Queue & Editor
     in-out property <[PendingRow]> pending-rows: [];
@@ -87,6 +86,8 @@ export component AppWindow inherits Window {
     callback open-capture-file();
     callback toggle-recording();
     callback toggle-intercept();
+    callback toggle-sys-proxy();
+    callback trust-ca();
     callback apply-filters();
     callback clear-traffic();
     callback select-record(int);
@@ -137,7 +138,7 @@ export component AppWindow inherits Window {
                     LineEdit {
                         text <=> root.ipc-addr;
                         placeholder-text: "127.0.0.1:9099";
-                        width: 135px;
+                        width: 128px;
                     }
 
                     Button {
@@ -159,6 +160,16 @@ export component AppWindow inherits Window {
                         text: intercept-enabled ? "Intercept: ON" : "Intercept: OFF";
                         clicked => { root.toggle-intercept(); }
                     }
+
+                    Button {
+                        text: sys-proxy-enabled ? "Sys Proxy: ON" : "Sys Proxy: OFF";
+                        clicked => { root.toggle-sys-proxy(); }
+                    }
+
+                    Button {
+                        text: ca-trusted ? "CA: Trusted" : "Trust CA";
+                        clicked => { root.trust-ca(); }
+                    }
                 }
 
                 HorizontalBox {
@@ -178,7 +189,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Mode Tabs & Filter Bar
+        // Mode Tabs & Unified Smart Search Bar
         Rectangle {
             background: bg-surface;
             border-color: border-col;
@@ -223,42 +234,20 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Filters Row
+                // Single Unified Search / Filter Bar (domain, url, app, req type, file type, method, status, proto)
                 HorizontalBox {
                     spacing: 6px;
 
                     LineEdit {
-                        text <=> root.filter-app;
-                        placeholder-text: "App / Process (e.g. firefox)";
+                        text <=> root.filter-query;
+                        placeholder-text: "Filter: domain:\"*.example.com\" url:\"/api\" req:xhr,ws file:json,js method:POST status:200 app:chrome";
                         horizontal-stretch: 1;
-                    }
-
-                    LineEdit {
-                        text <=> root.filter-domain;
-                        placeholder-text: "Domain (e.g. *.example.com)";
-                        horizontal-stretch: 1;
-                    }
-
-                    ComboBox {
-                        model: ["ALL", "HTTPS", "HTTP", "WS", "WSS", "TCP", "UDP"];
-                        current-value <=> root.filter-protocol;
-                        width: 92px;
-                    }
-
-                    ComboBox {
-                        model: ["all", "json", "js", "html", "css", "image", "video", "audio", "pdf", "wasm", "xml", "text", "binary"];
-                        current-value <=> root.filter-file-type;
-                        width: 96px;
-                    }
-
-                    LineEdit {
-                        text <=> root.filter-search;
-                        placeholder-text: "Search URL / body...";
-                        horizontal-stretch: 1;
+                        accepted => { root.apply-filters(); }
                     }
 
                     Button {
-                        text: "Apply";
+                        text: "Filter";
+                        primary: true;
                         clicked => { root.apply-filters(); }
                     }
 
@@ -270,24 +259,26 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Main Workspace: Live Monitor / Capture Reader
-        if active-tab != 1 : HorizontalBox {
-            spacing: 8px;
+        // Main Workspace: Resizable Split Pane for Live Monitor / Capture Reader
+        if active-tab != 1 : workspace-box := Rectangle {
             vertical-stretch: 1;
+            background: transparent;
 
-            // Traffic Table Pane
+            // Left: Traffic Table Pane
             Rectangle {
+                x: 0px;
+                y: 0px;
+                width: Math.max(240px, parent.width * root.split-ratio - 5px);
+                height: parent.height;
                 background: bg-surface;
                 border-color: border-col;
                 border-width: 1px;
                 border-radius: 6px;
-                horizontal-stretch: 3;
 
                 VerticalBox {
                     padding: 6px;
                     spacing: 4px;
 
-                    // Column Header
                     Rectangle {
                         height: 26px;
                         background: bg-elevated;
@@ -298,14 +289,14 @@ export component AppWindow inherits Window {
                             padding-right: 8px;
                             spacing: 6px;
 
-                            Text { text: "Time"; width: 62px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
-                            Text { text: "Proto"; width: 48px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
-                            Text { text: "App"; width: 105px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
-                            Text { text: "Method"; width: 68px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
-                            Text { text: "Code"; width: 40px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
-                            Text { text: "Type"; width: 52px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Time"; width: 58px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Proto"; width: 46px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "App"; width: 96px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Method"; width: 64px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Code"; width: 38px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Type"; width: 48px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
                             Text { text: "Target / URL"; horizontal-stretch: 1; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
-                            Text { text: "Size"; width: 56px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
+                            Text { text: "Size"; width: 52px; font-weight: 700; font-size: 11px; color: text-muted; vertical-alignment: center; }
                         }
                     }
 
@@ -326,27 +317,61 @@ export component AppWindow inherits Window {
                                 padding-right: 8px;
                                 spacing: 6px;
 
-                                Text { text: row.time; width: 62px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
-                                Text { text: row.protocol; width: 48px; font-size: 11px; font-weight: 700; color: accent; vertical-alignment: center; overflow: elide; }
-                                Text { text: row.process; width: 105px; font-size: 11px; color: text-primary; vertical-alignment: center; overflow: elide; }
-                                Text { text: row.method; width: 68px; font-size: 11px; font-weight: 600; color: text-primary; vertical-alignment: center; overflow: elide; }
-                                Text { text: row.status; width: 40px; font-size: 11px; color: text-primary; vertical-alignment: center; overflow: elide; }
-                                Text { text: row.file-type; width: 52px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.time; width: 58px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.protocol; width: 46px; font-size: 11px; font-weight: 700; color: accent; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.process; width: 96px; font-size: 11px; color: text-primary; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.method; width: 64px; font-size: 11px; font-weight: 600; color: text-primary; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.status; width: 38px; font-size: 11px; color: text-primary; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.file-type; width: 48px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
                                 Text { text: row.target; horizontal-stretch: 1; font-size: 11px; color: text-primary; vertical-alignment: center; overflow: elide; }
-                                Text { text: row.size; width: 56px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
+                                Text { text: row.size; width: 52px; font-size: 11px; color: text-muted; vertical-alignment: center; overflow: elide; }
                             }
                         }
                     }
                 }
             }
 
-            // Detail Inspector Pane
+            // Draggable Vertical Splitter
             Rectangle {
+                x: parent.width * root.split-ratio - 5px;
+                y: 0px;
+                width: 10px;
+                height: parent.height;
+                background: transparent;
+
+                Rectangle {
+                    x: 3px;
+                    y: parent.height * 0.35;
+                    width: 4px;
+                    height: parent.height * 0.30;
+                    border-radius: 2px;
+                    background: split-ta.pressed || split-ta.has-hover ? accent : border-col;
+                }
+
+                split-ta := TouchArea {
+                    mouse-cursor: MouseCursor.col-resize;
+                    moved => {
+                        if workspace-box.width > 1px {
+                            root.split-ratio = Math.clamp(
+                                root.split-ratio + (self.mouse-x - self.pressed-x) / workspace-box.width,
+                                0.22,
+                                0.80
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Right: DevTools-Style Raw Request / Response / Overview Inspector
+            Rectangle {
+                x: parent.width * root.split-ratio + 5px;
+                y: 0px;
+                width: Math.max(220px, parent.width * (1.0 - root.split-ratio) - 5px);
+                height: parent.height;
                 background: bg-surface;
                 border-color: border-col;
                 border-width: 1px;
                 border-radius: 6px;
-                horizontal-stretch: 2;
 
                 VerticalBox {
                     padding: 8px;
@@ -360,53 +385,68 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                     }
 
-                    Text { text: "Request Headers"; font-size: 11px; font-weight: 600; color: text-muted; }
-                    TextEdit {
-                        text: detail-req-headers;
+                    // DevTools Inspector Tabs
+                    HorizontalBox {
+                        spacing: 6px;
+
+                        Button {
+                            text: "Request";
+                            primary: inspector-tab == 0;
+                            clicked => { root.inspector-tab = 0; }
+                        }
+
+                        Button {
+                            text: "Response";
+                            primary: inspector-tab == 1;
+                            clicked => { root.inspector-tab = 1; }
+                        }
+
+                        Button {
+                            text: "Overview";
+                            primary: inspector-tab == 2;
+                            clicked => { root.inspector-tab = 2; }
+                        }
+                    }
+
+                    if inspector-tab == 0 : TextEdit {
+                        text: detail-raw-request;
                         read-only: true;
-                        font-size: 11px;
+                        font-size: 12px;
                         vertical-stretch: 1;
                     }
 
-                    Text { text: "Request Body / Outbound Payload"; font-size: 11px; font-weight: 600; color: text-muted; }
-                    TextEdit {
-                        text: detail-req-body;
+                    if inspector-tab == 1 : TextEdit {
+                        text: detail-raw-response;
                         read-only: true;
-                        font-size: 11px;
+                        font-size: 12px;
                         vertical-stretch: 1;
                     }
 
-                    Text { text: "Response Headers"; font-size: 11px; font-weight: 600; color: text-muted; }
-                    TextEdit {
-                        text: detail-res-headers;
+                    if inspector-tab == 2 : TextEdit {
+                        text: detail-overview;
                         read-only: true;
-                        font-size: 11px;
+                        font-size: 12px;
                         vertical-stretch: 1;
-                    }
-
-                    Text { text: "Response Body / Inbound Payload"; font-size: 11px; font-weight: 600; color: text-muted; }
-                    TextEdit {
-                        text: detail-res-body;
-                        read-only: true;
-                        font-size: 11px;
-                        vertical-stretch: 2;
                     }
                 }
             }
         }
 
-        // Main Workspace: Interactive Interception Queue & Editor
-        if active-tab == 1 : HorizontalBox {
-            spacing: 8px;
+        // Main Workspace: Resizable Split Pane for Interactive Interception Queue & Editor
+        if active-tab == 1 : intercept-box := Rectangle {
             vertical-stretch: 1;
+            background: transparent;
 
             // Left: Paused Items Queue
             Rectangle {
+                x: 0px;
+                y: 0px;
+                width: Math.max(220px, parent.width * root.intercept-split-ratio - 5px);
+                height: parent.height;
                 background: bg-surface;
                 border-color: border-col;
                 border-width: 1px;
                 border-radius: 6px;
-                horizontal-stretch: 2;
 
                 VerticalBox {
                     padding: 8px;
@@ -461,13 +501,47 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Draggable Vertical Splitter for Intercept View
+            Rectangle {
+                x: parent.width * root.intercept-split-ratio - 5px;
+                y: 0px;
+                width: 10px;
+                height: parent.height;
+                background: transparent;
+
+                Rectangle {
+                    x: 3px;
+                    y: parent.height * 0.35;
+                    width: 4px;
+                    height: parent.height * 0.30;
+                    border-radius: 2px;
+                    background: isplit-ta.pressed || isplit-ta.has-hover ? accent : border-col;
+                }
+
+                isplit-ta := TouchArea {
+                    mouse-cursor: MouseCursor.col-resize;
+                    moved => {
+                        if intercept-box.width > 1px {
+                            root.intercept-split-ratio = Math.clamp(
+                                root.intercept-split-ratio + (self.mouse-x - self.pressed-x) / intercept-box.width,
+                                0.22,
+                                0.75
+                            );
+                        }
+                    }
+                }
+            }
+
             // Right: Live Request / Response / Frame Editor
             Rectangle {
+                x: parent.width * root.intercept-split-ratio + 5px;
+                y: 0px;
+                width: Math.max(260px, parent.width * (1.0 - root.intercept-split-ratio) - 5px);
+                height: parent.height;
                 background: bg-surface;
                 border-color: border-col;
                 border-width: 1px;
                 border-radius: 6px;
-                horizontal-stretch: 3;
 
                 VerticalBox {
                     padding: 8px;
@@ -478,7 +552,7 @@ export component AppWindow inherits Window {
                         alignment: space-between;
 
                         Text {
-                            text: edit-intercept-id == "" ? "No paused item selected" : "Editing Intercept: " + edit-intercept-id;
+                            text: edit-intercept-id == "" ? "Click a paused item on the left to inspect & edit" : "Editing Intercept: " + edit-intercept-id;
                             font-size: 12px;
                             font-weight: 700;
                             color: text-primary;
@@ -520,14 +594,14 @@ export component AppWindow inherits Window {
                     Text { text: "Headers (Key: Value per line)"; font-size: 11px; font-weight: 600; color: text-muted; }
                     TextEdit {
                         text <=> root.edit-headers;
-                        font-size: 11px;
+                        font-size: 12px;
                         vertical-stretch: 1;
                     }
 
                     Text { text: "Body / Payload (use base64:... for binary)"; font-size: 11px; font-weight: 600; color: text-muted; }
                     TextEdit {
                         text <=> root.edit-body;
-                        font-size: 11px;
+                        font-size: 12px;
                         vertical-stretch: 2;
                     }
                 }

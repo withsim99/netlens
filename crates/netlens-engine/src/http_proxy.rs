@@ -64,8 +64,9 @@ async fn handle_connect_tunnel(
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: NetLens\r\n\r\n")
         .await?;
+    client.flush().await?;
 
-    // Check if MITM TLS inspection is appropriate; if CA cert signing fails, fall back to blind tunnel.
+    // Generate or retrieve cached leaf certificate for this host
     let server_cfg = match state.ca.server_config_for_host(&host) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -77,7 +78,40 @@ async fn handle_connect_tunnel(
     };
 
     let acceptor = TlsAcceptor::from(server_cfg);
-    let mut tls_client = acceptor.accept(client).await?;
+    let mut tls_client = match acceptor.accept(client).await {
+        Ok(s) => s,
+        Err(err) => {
+            // Surface TLS handshake rejections (e.g., untrusted CA or cert pinning) visibly in GUI
+            state.record_traffic(TrafficRecord {
+                id: Uuid::new_v4().to_string(),
+                timestamp: Utc::now(),
+                protocol: Protocol::Https,
+                direction: Direction::Outbound,
+                process,
+                src_addr: peer.to_string(),
+                dst_host: host.clone(),
+                dst_port: port,
+                method: "TLS-ERR".to_string(),
+                url_or_target: format!("https://{host}:{port}"),
+                status_code: None,
+                content_type: "text/plain".to_string(),
+                file_type: "error".to_string(),
+                request_headers: vec![],
+                response_headers: vec![],
+                request_body: String::new(),
+                response_body: format!(
+                    "Client TLS handshake failed ({err}). Ensure NetLens Root CA is trusted, or the app may use certificate pinning."
+                ),
+                bytes_sent: 0,
+                bytes_received: 0,
+                duration_ms: 0,
+                intercepted: false,
+                modified: false,
+                dropped: false,
+            });
+            return Err(err.into());
+        }
+    };
 
     let upstream_tcp = TcpStream::connect((host.as_str(), port)).await?;
     let server_name = ServerName::try_from(host.clone())
@@ -105,40 +139,46 @@ async fn handle_plain_http(
     first_req: ParsedHttpRequest,
     state: Arc<EngineState>,
 ) -> Result<()> {
-    let (host, port, path) = extract_http_target(&first_req);
-    let mut upstream = TcpStream::connect((host.as_str(), port)).await?;
+    let mut current_req = Some(first_req);
+    let mut cached_upstream: Option<(String, u16, TcpStream)> = None;
 
-    let mut req = first_req;
-    req.target = path;
+    while let Some(mut req) = current_req {
+        let (host, port, path) = extract_http_target(&req);
+        req.target = path;
+        req.ensure_host_header(&host, port, false);
+        let keep_alive = !req.has_connection_close();
 
-    let upgraded = process_single_http_exchange(
-        &mut client,
-        &mut upstream,
-        peer,
-        &process,
-        &host,
-        port,
-        false,
-        req,
-        &state,
-    )
-    .await?;
+        // Reuse upstream socket only when host and port match; reconnect otherwise.
+        let need_connect = match &cached_upstream {
+            Some((h, p, _)) => h != &host || *p != port,
+            None => true,
+        };
+        if need_connect {
+            let stream = TcpStream::connect((host.as_str(), port)).await?;
+            cached_upstream = Some((host.clone(), port, stream));
+        }
 
-    if upgraded {
-        return Ok(());
+        let (_, _, ref mut upstream) = cached_upstream.as_mut().unwrap();
+        let upgraded = process_single_http_exchange(
+            &mut client,
+            upstream,
+            peer,
+            &process,
+            &host,
+            port,
+            false,
+            req,
+            &state,
+        )
+        .await?;
+
+        if upgraded || !keep_alive {
+            break;
+        }
+        current_req = read_http_request(&mut client).await?;
     }
 
-    proxy_http_loop(
-        &mut client,
-        &mut upstream,
-        peer,
-        &process,
-        &host,
-        port,
-        false,
-        &state,
-    )
-    .await
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -157,9 +197,10 @@ where
     U: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
-        let Some(req) = read_http_request(client).await? else {
+        let Some(mut req) = read_http_request(client).await? else {
             break;
         };
+        req.ensure_host_header(host, port, is_tls);
         let keep_alive = !req.has_connection_close();
         let upgraded = process_single_http_exchange(
             client, upstream, peer, process, host, port, is_tls, req, state,
@@ -172,7 +213,7 @@ where
     Ok(())
 }
 
-/// Returns `Ok(true)` if the connection upgraded to WebSocket (and has now finished).
+/// Returns `Ok(true)` if the connection upgraded to WebSocket (and has now finished) or closed.
 #[allow(clippy::too_many_arguments)]
 async fn process_single_http_exchange<C, U>(
     client: &mut C,
@@ -299,13 +340,22 @@ where
     upstream.write_all(&raw_req).await?;
     upstream.flush().await?;
 
-    // 3. Read upstream HTTP response
-    let Some(mut res) = read_http_response(upstream, req.method.eq_ignore_ascii_case("HEAD")).await?
-    else {
-        return Ok(false);
+    // 3. Read upstream HTTP response (skipping any interim 100 Continue)
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let mut res = loop {
+        let Some(r) = read_http_response(upstream, is_head).await? else {
+            return Ok(true);
+        };
+        if r.status_code == 100 {
+            let _ = client.write_all(&r.serialize()).await;
+            let _ = client.flush().await;
+            continue;
+        }
+        break r;
     };
 
     let res_ct = res.header_value("content-type").unwrap_or_default();
+    let res_conn_close = res.has_connection_close();
 
     // 4. Optional GUI-gated response interception (skip pausing 101 Switching Protocols)
     if res.status_code != 101
@@ -405,7 +455,7 @@ where
         return Ok(true);
     }
 
-    Ok(false)
+    Ok(res_conn_close)
 }
 
 /// Relay RFC 6455 WebSocket frames in both directions with real-time recording and GUI interception.
@@ -622,9 +672,22 @@ impl ParsedHttpRequest {
             .unwrap_or(false)
     }
 
+    fn ensure_host_header(&mut self, host: &str, port: u16, is_tls: bool) {
+        if !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            let default_port = if is_tls { 443 } else { 80 };
+            let val = if port == default_port {
+                host.to_string()
+            } else {
+                format!("{host}:{port}")
+            };
+            self.headers.insert(0, ("Host".to_string(), val));
+        }
+    }
+
     fn set_content_length(&mut self, len: usize) {
-        self.headers
-            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("transfer-encoding"));
+        self.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("transfer-encoding")
+        });
         self.headers
             .push(("Content-Length".to_string(), len.to_string()));
     }
@@ -632,7 +695,9 @@ impl ParsedHttpRequest {
     fn serialize(&self) -> Vec<u8> {
         let mut buf = format!("{} {} {}\r\n", self.method, self.target, self.version).into_bytes();
         for (k, v) in &self.headers {
-            if k.eq_ignore_ascii_case("proxy-connection") {
+            if k.eq_ignore_ascii_case("proxy-connection")
+                || k.eq_ignore_ascii_case("proxy-authorization")
+            {
                 continue;
             }
             buf.extend_from_slice(k.as_bytes());
@@ -662,9 +727,16 @@ impl ParsedHttpResponse {
             .map(|(_, v)| v.clone())
     }
 
+    fn has_connection_close(&self) -> bool {
+        self.header_value("connection")
+            .map(|v| v.to_ascii_lowercase().contains("close"))
+            .unwrap_or(false)
+    }
+
     fn set_content_length(&mut self, len: usize) {
-        self.headers
-            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("transfer-encoding"));
+        self.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("transfer-encoding")
+        });
         self.headers
             .push(("Content-Length".to_string(), len.to_string()));
     }
@@ -680,7 +752,11 @@ impl ParsedHttpResponse {
             buf.extend_from_slice(v.as_bytes());
             buf.extend_from_slice(b"\r\n");
         }
-        if !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        if !self
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            && self.status_code != 100
             && self.status_code != 101
             && self.status_code != 204
             && self.status_code != 304
@@ -771,7 +847,8 @@ async fn read_http_response<R: AsyncRead + Unpin>(
         }
     }
 
-    let no_body = is_head || status_code == 101 || status_code == 204 || status_code == 304;
+    let no_body =
+        is_head || (100..200).contains(&status_code) || status_code == 204 || status_code == 304;
     let body = if no_body {
         Vec::new()
     } else {
@@ -803,7 +880,6 @@ async fn read_http_body<R: AsyncRead + Unpin>(
             let size_hex = size_line.split(';').next().unwrap_or("0").trim();
             let chunk_len = usize::from_str_radix(size_hex, 16).unwrap_or(0);
             if chunk_len == 0 {
-                // Consume trailing CRLF after last chunk
                 let _ = read_crlf_line(reader).await;
                 break;
             }
@@ -876,7 +952,9 @@ fn extract_http_target(req: &ParsedHttpRequest) -> (String, u16, String) {
         let (h, p) = split_host_port(auth, 80);
         return (h, p, path);
     }
-    let host_hdr = req.header_value("host").unwrap_or_else(|| "127.0.0.1".to_string());
+    let host_hdr = req
+        .header_value("host")
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let (h, p) = split_host_port(&host_hdr, 80);
     (h, p, req.target.clone())
 }
