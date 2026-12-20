@@ -4,6 +4,7 @@ pub mod intercept;
 pub mod ipc_server;
 pub mod process;
 pub mod socks5;
+pub mod tun_capture;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +33,9 @@ pub struct EngineConfig {
     pub ca_dir: PathBuf,
     pub initial_filter: FilterSpec,
     pub print_cli_summary: bool,
+    pub enable_tun: bool,
+    pub tun_ip: String,
+    pub tun_dll: Option<PathBuf>,
 }
 
 pub struct EngineState {
@@ -205,6 +209,17 @@ pub async fn run_engine(config: EngineConfig) -> Result<()> {
 
     let http_task = http_proxy::run_http_proxy(config.proxy_addr.clone(), state.clone());
     let socks_task = socks5::run_socks5_proxy(config.socks_addr.clone(), state.clone());
+
+    if config.enable_tun {
+        let tun_state = state.clone();
+        let tun_ip = config.tun_ip.clone();
+        let tun_dll = config.tun_dll.clone();
+        tokio::spawn(async move {
+            if let Err(err) = tun_capture::run_tun_capture(tun_ip, tun_dll, tun_state).await {
+                error!("Wintun TUN capture stopped: {err}");
+            }
+        });
+    }
 
     if let Some(ipc_addr) = config.ipc_addr.clone() {
         let ipc_task = ipc_server::run_ipc_server(ipc_addr, state.clone());

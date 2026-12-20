@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use dashmap::DashMap;
 use rcgen::{BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 /// Manages the local NetLens Root CA and dynamically signs per-host leaf certificates
@@ -15,6 +16,7 @@ pub struct CertificateAuthority {
     ca_cert_der: CertificateDer<'static>,
     cert_path: PathBuf,
     key_path: PathBuf,
+    crypto_provider: Arc<CryptoProvider>,
     host_cache: DashMap<String, Arc<ServerConfig>>,
     upstream_client_config: Arc<ClientConfig>,
 }
@@ -28,7 +30,8 @@ impl CertificateAuthority {
 
     /// Load an existing Root CA from `dir`, or generate a new one if absent.
     pub fn load_or_create<P: AsRef<Path>>(dir: P) -> Result<Arc<Self>> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[allow(deprecated)]
+        let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
 
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
@@ -77,7 +80,8 @@ impl CertificateAuthority {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let upstream_client_config = Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(crypto_provider.clone())
+                .with_safe_default_protocol_versions()?
                 .with_root_certificates(root_store)
                 .with_no_client_auth(),
         );
@@ -88,6 +92,7 @@ impl CertificateAuthority {
             ca_cert_der,
             cert_path,
             key_path,
+            crypto_provider,
             host_cache: DashMap::new(),
             upstream_client_config,
         }))
@@ -126,7 +131,8 @@ impl CertificateAuthority {
         ];
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 
-        let mut server_cfg = ServerConfig::builder()
+        let mut server_cfg = ServerConfig::builder_with_provider(self.crypto_provider.clone())
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(cert_chain, key_der)?;
         server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];

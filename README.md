@@ -74,3 +74,15 @@ netlens-cli query session.nlcap --domain api.github.com --file-type json --limit
 ## Cloud Build (GitHub Actions)
 
 Push this repository to GitHub and trigger the **Build NetLens Release** workflow under the **Actions** tab. It automatically compiles optimized, stripped release binaries for Windows (`netlens-windows-x86_64.zip`) and Linux (`netlens-linux-x86_64.tar.gz`) without needing a local Rust toolchain.
+
+## Windows TUN Mode (`wintun`)
+
+To capture raw TCP/UDP traffic from desktop apps that ignore Windows system proxy settings, run `netlens-cli` **as Administrator** with `--tun` (using the bundled `wintun.dll` in the same folder):
+
+```powershell
+netlens-cli record --tun --tun-ip 10.88.0.1 --output tun_session.nlcap
+# or with the Slint GUI engine:
+netlens-cli serve --tun --tun-ip 10.88.0.1 --output tun_live.nlcap
+```
+
+NetLens creates a visible `NetLens` virtual network adapter at `10.88.0.1/24` and captures IPv4 TCP/UDP packets routed into it alongside OS process attribution. Note that core Windows OS services enforcing certificate pinning still reject custom Root CAs for HTTPS decryption.

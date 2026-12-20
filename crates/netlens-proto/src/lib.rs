@@ -4,4 +4,4 @@ pub mod storage;
 
 pub use ipc::*;
 pub use model::*;
-pub use storage::CaptureStore;
+pub use storage::{domain_matches, record_matches_filter, CaptureStore};

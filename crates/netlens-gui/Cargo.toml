@@ -6,15 +6,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 netlens-proto = { path = "../netlens-proto" }
 rfd.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 slint.workspace = true
 tokio.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true

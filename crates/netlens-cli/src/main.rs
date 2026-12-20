@@ -66,6 +66,18 @@ enum Commands {
         /// Suppress live per-request terminal printing
         #[arg(long)]
         quiet: bool,
+
+        /// Enable Windows Wintun Layer-3 TUN adapter capture (requires Administrator + wintun.dll)
+        #[arg(long)]
+        tun: bool,
+
+        /// Static IPv4 address for the NetLens TUN virtual interface
+        #[arg(long, default_value = "10.88.0.1")]
+        tun_ip: String,
+
+        /// Optional explicit path to wintun.dll (defaults to executable directory / PATH)
+        #[arg(long)]
+        tun_dll: Option<PathBuf>,
     },
 
     /// Run the engine with the loopback IPC control server so `netlens-gui` can stream traffic
@@ -104,6 +116,18 @@ enum Commands {
 
         #[arg(long)]
         ca_dir: Option<PathBuf>,
+
+        /// Enable Windows Wintun Layer-3 TUN adapter capture (requires Administrator + wintun.dll)
+        #[arg(long)]
+        tun: bool,
+
+        /// Static IPv4 address for the NetLens TUN virtual interface
+        #[arg(long, default_value = "10.88.0.1")]
+        tun_ip: String,
+
+        /// Optional explicit path to wintun.dll (defaults to executable directory / PATH)
+        #[arg(long)]
+        tun_dll: Option<PathBuf>,
     },
 
     /// Query and search a recorded `.nlcap` capture file from the terminal.
@@ -193,6 +217,9 @@ async fn main() -> Result<()> {
             protocol,
             ca_dir,
             quiet,
+            tun,
+            tun_ip,
+            tun_dll,
         } => {
             let ca_dir = ca_dir.unwrap_or_else(CertificateAuthority::default_dir);
             println!("NetLens CLI — Record-Only Mode (interception requires netlens-gui)");
@@ -217,6 +244,9 @@ async fn main() -> Result<()> {
                     None,
                 ),
                 print_cli_summary: !quiet,
+                enable_tun: tun,
+                tun_ip,
+                tun_dll,
             };
             run_engine(config).await?;
         }
@@ -233,6 +263,9 @@ async fn main() -> Result<()> {
             file_type,
             protocol,
             ca_dir,
+            tun,
+            tun_ip,
+            tun_dll,
         } => {
             let ca_dir = ca_dir.unwrap_or_else(CertificateAuthority::default_dir);
             println!("NetLens Engine — GUI Interception Server Mode");
@@ -259,6 +292,9 @@ async fn main() -> Result<()> {
                     None,
                 ),
                 print_cli_summary: false,
+                enable_tun: tun,
+                tun_ip,
+                tun_dll,
             };
             run_engine(config).await?;
         }
